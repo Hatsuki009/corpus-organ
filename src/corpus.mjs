@@ -181,7 +181,7 @@ function chunkDocument(content, opts = {}) {
         heading: currentHeading,
         summaryText: summarize(fullText, currentHeading),
         fullText,
-        lineRange: { start: bufStart + 1, end: bufStart + buf.length },
+        lineRange: `L${bufStart + 1}-L${bufStart + buf.length}`,
         hash: sha256(fullText),
       });
     }
@@ -316,11 +316,20 @@ export function createCorpus(opts) {
     const hash = sha256(content);
     const docId = docIdOf(absPath);
     const existing = manifest.docs.find((d) => d.docId === docId) || null;
-    const mode = options.mode ? normalizeMode(options.mode) : normalizeMode(existing?.mode ?? DEFAULT_MODE);
+    // 既有资料重新入库时保留既有粒度；显式改粒度请走 setMode()。
+    const mode = existing ? normalizeMode(existing.mode ?? DEFAULT_MODE) : normalizeMode(options.mode ?? DEFAULT_MODE);
     const scope = String(options.scope ?? existing?.scope ?? DEFAULT_SCOPE).trim() || DEFAULT_SCOPE;
 
-    if (existing && existing.hash === hash && existing.mode === mode && existing.scope === scope) {
-      return { ok: true, skipped: true, docId, path: existing.path, chunks: existing.chunkCount || 0, mode, scope };
+    if (existing && existing.hash === hash) {
+      return {
+        ok: true,
+        skipped: true,
+        docId,
+        sourcePath: existing.sourcePath,
+        chunks: existing.chunkCount || 0,
+        mode: existing.mode,
+        scope: existing.scope,
+      };
     }
 
     const rawChunks = chunkDocument(content);
@@ -344,7 +353,7 @@ export function createCorpus(opts) {
     const doc = {
       docId,
       title: String(title).trim() || docId,
-      path: sourcePath,
+      sourcePath,
       mode,
       scope,
       hash,
@@ -367,7 +376,7 @@ export function createCorpus(opts) {
       skipped: false,
       updated: Boolean(existing),
       docId,
-      path: doc.path,
+      sourcePath: doc.sourcePath,
       chunks: chunks.length,
       mode,
       scope,
@@ -437,8 +446,8 @@ export function createCorpus(opts) {
    * @param {'exclude' | 'summary' | 'full'} mode
    */
   function setMode(docId, mode) {
+    const nextMode = normalizeMode(mode);
     try {
-      const nextMode = normalizeMode(mode);
       const manifest = readManifest(corpusDir);
       const doc = manifest.docs.find((d) => d.docId === docId);
       if (!doc) return { ok: false, error: 'DOC_NOT_FOUND', docId };
@@ -465,18 +474,20 @@ export function createCorpus(opts) {
       const rawQuery = String(query || '').trim().toLowerCase();
       const scope = typeof options.scope === 'string' && options.scope.trim() ? options.scope.trim() : null;
       const topK = Math.max(1, Math.min(50, Number(options.topK) || defaultTopK));
-      const maxChars = Math.max(1, Math.min(20000, Number(options.maxChars) || defaultMaxChars));
+      const explicitMaxChars = Number(options.maxChars);
+      const manifest = readManifest(corpusDir);
+      const candidates = manifest.docs
+        .filter((d) => d.mode !== 'exclude')
+        .filter((d) => (scope ? d.scope === scope : true));
+      // 默认 1200；候选资料中存在 full 模式时自动放宽到 2800。
+      const maxChars = explicitMaxChars > 0
+        ? Math.max(1, Math.min(20000, explicitMaxChars))
+        : (candidates.some((d) => d.mode === 'full') ? FULL_MAX_CHARS : defaultMaxChars);
       if (!rawQuery) {
         return { ok: true, query: '', scope, topK, maxChars, totalChars: 0, items: [] };
       }
 
-      const manifest = readManifest(corpusDir);
-      const docs = new Map(
-        manifest.docs
-          .filter((d) => d.mode !== 'exclude')
-          .filter((d) => (scope ? d.scope === scope : true))
-          .map((d) => [d.docId, d]),
-      );
+      const docs = new Map(candidates.map((d) => [d.docId, d]));
       if (!docs.size) {
         return { ok: true, query, scope, topK, maxChars, totalChars: 0, items: [] };
       }
@@ -511,16 +522,17 @@ export function createCorpus(opts) {
           truncated = true;
         }
         totalChars += text.length;
-        const start = Number(chunk.lineRange?.start) || 0;
-        const end = Number(chunk.lineRange?.end) || start;
+        const lineRange = typeof chunk.lineRange === 'string' && /^L\d+-L\d+$/.test(chunk.lineRange)
+          ? chunk.lineRange
+          : 'L0-L0';
         items.push({
           docId: doc.docId,
           title: doc.title,
           scope: doc.scope,
           mode,
           heading: chunk.heading || '',
-          lineRange: { start, end },
-          citation: `[${doc.docId} | ${mode} | L${start}-L${end}]`,
+          lineRange,
+          citation: `[${doc.docId} | ${mode} | ${lineRange}]`,
           text,
           truncated,
           score,
@@ -552,7 +564,7 @@ export function createCorpus(opts) {
         docs: manifest.docs.map((d) => ({
           docId: d.docId,
           title: d.title,
-          path: d.path,
+          sourcePath: d.sourcePath,
           mode: d.mode,
           scope: d.scope,
           hash: d.hash,

@@ -75,6 +75,7 @@ describe('corpus 引擎：增量入库、哈希幂等与变更更新', () => {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     assert.equal(manifest.docs.length, 1);
     assert.equal(manifest.docs[0].docId, docId);
+    assert.equal(manifest.docs[0].sourcePath, notePath.split(path.sep).join('/'));
     assert.equal(manifest.docs[0].mode, 'summary');
     assert.equal(manifest.docs[0].scope, 'paper');
     assert.match(manifest.docs[0].hash, /^[0-9a-f]{64}$/);
@@ -86,8 +87,7 @@ describe('corpus 引擎：增量入库、哈希幂等与变更更新', () => {
     assert.equal(new Set(chunks.map((c) => c.chunkId)).size, chunks.length);
     for (const chunk of chunks) {
       assert.equal(chunk.docId, docId);
-      assert.ok(chunk.lineRange.start >= 1);
-      assert.ok(chunk.lineRange.end >= chunk.lineRange.start);
+      assert.match(chunk.lineRange, /^L\d+-L\d+$/);
       assert.match(chunk.hash, /^[0-9a-f]{64}$/);
       assert.equal(typeof chunk.summaryText, 'string');
       assert.equal(typeof chunk.fullText, 'string');
@@ -106,20 +106,34 @@ describe('corpus 引擎：增量入库、哈希幂等与变更更新', () => {
       '\n\n## 补充结论\n\n第二轮复核确认：南侧补测完成后应优先复核生态缓冲区边界。\n',
       'utf8',
     );
+    // 内容变更时即使传入 mode，也必须保留清单中的既有粒度。
     const third = corpus.ingest(notePath, { scope: 'paper', mode: 'full' });
     assert.equal(third.ok, true);
     assert.equal(third.skipped, 0);
     assert.equal(third.docs[0].docId, docId);
     assert.equal(third.docs[0].updated, true);
-    assert.equal(third.docs[0].mode, 'full');
+    assert.equal(third.docs[0].mode, 'summary');
 
     const changedManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     assert.notEqual(changedManifest.docs[0].hash, manifest.docs[0].hash);
     assert.equal(changedManifest.docs[0].chunkCount, third.docs[0].chunks);
+    assert.equal(changedManifest.docs[0].mode, 'summary');
     const changedChunks = readJsonl(path.join(corpusDir, 'chunks.jsonl'));
     assert.equal(changedChunks.length, third.docs[0].chunks, '旧切块必须被替换而非累积');
     assert.equal(new Set(changedChunks.map((c) => c.chunkId)).size, changedChunks.length);
+    for (const chunk of changedChunks) assert.match(chunk.lineRange, /^L\d+-L\d+$/);
     assert.ok(changedChunks.some((c) => c.fullText.includes('南侧补测完成后')));
+
+    const setFull = corpus.setMode(docId, 'full');
+    assert.equal(setFull.ok, true);
+    fs.appendFileSync(notePath, '\n\n## 二次补充\n\n第三轮确认：补测完成后复核缓冲区边界即可定稿。\n', 'utf8');
+    const fourth = corpus.ingest(notePath);
+    assert.equal(fourth.ok, true);
+    assert.equal(fourth.skipped, 0);
+    assert.equal(fourth.docs[0].mode, 'full', 'setMode 后的粒度不得被重新入库覆盖');
+    const fourthManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.equal(fourthManifest.docs[0].mode, 'full');
+    assert.notEqual(fourthManifest.docs[0].hash, changedManifest.docs[0].hash);
   });
 
   it('目录递归入库只收 .md/.txt，异常路径返回结构化失败而不抛异常', () => {
@@ -172,7 +186,9 @@ describe('corpus 引擎：三档粒度与引用行号', () => {
     assert.equal(summaryItem.mode, 'summary');
     assert.equal(summaryItem.docId, docId);
     assert.match(summaryItem.citation, new RegExp(`^\\[${docId} \\| summary \\| L\\d+-L\\d+\\]$`));
-    assert.ok(summaryItem.lineRange.start <= targetLine && targetLine <= summaryItem.lineRange.end);
+    const range = /^L(\d+)-L(\d+)$/.exec(summaryItem.lineRange);
+    assert.ok(range, `lineRange 必须是 Lx-Ly 字符串，实际=${summaryItem.lineRange}`);
+    assert.ok(Number(range[1]) <= targetLine && targetLine <= Number(range[2]));
     assert.ok(summaryItem.text.includes('核心保护区'));
     assert.ok(summaryItem.text.length <= 280, '摘要必须是受控的摘要级文本');
 
@@ -199,8 +215,7 @@ describe('corpus 引擎：三档粒度与引用行号', () => {
     assert.equal(blocked.ok, true);
     assert.equal(blocked.items.length, 0, 'exclude 文档必须从检索中彻底消失');
 
-    const badMode = corpus.setMode(docId, 'everything');
-    assert.equal(badMode.ok, false);
+    assert.throws(() => corpus.setMode(docId, 'everything'), /mode/);
     const missingDoc = corpus.setMode('doc-0000000000', 'summary');
     assert.equal(missingDoc.ok, false);
     assert.equal(missingDoc.error, 'DOC_NOT_FOUND');
@@ -233,6 +248,22 @@ describe('corpus 引擎：三档粒度与引用行号', () => {
     for (const item of budgeted.items) {
       assert.match(item.citation, /^\[doc-[0-9a-f]{10} \| (summary|full) \| L\d+-L\d+\]$/);
     }
+
+    const summaryDefault = corpus.search('潮汐能 关键结论', { scope: 'paper' });
+    assert.equal(summaryDefault.maxChars, 1200, '纯 summary 作用域默认预算应为 1200');
+
+    const longNote = [
+      '# 长文资料',
+      '',
+      ...Array.from({ length: 60 }, (_, i) => `第 ${i + 1} 段：长文检索需要评估潮汐能选址、生态约束、施工窗口与并网距离。`),
+    ].join('\n');
+    fs.writeFileSync(path.join(tmp, 'long.md'), longNote, 'utf8');
+    corpus.ingest(path.join(tmp, 'long.md'), { scope: 'long', mode: 'full' });
+    const fullDefault = corpus.search('长文检索', { scope: 'long' });
+    assert.equal(fullDefault.maxChars, 2800, '含 full 资料的默认预算应放宽到 2800');
+    assert.ok(fullDefault.items.length >= 2);
+    assert.ok(fullDefault.totalChars > 1200, `full 模式应能突破 1200，实际=${fullDefault.totalChars}`);
+    assert.ok(fullDefault.totalChars <= 2800, `full 模式不得超过 2800，实际=${fullDefault.totalChars}`);
   });
 });
 
@@ -410,6 +441,13 @@ describe('MCP stdio JSON-RPC 三个工具真实调用闭环', () => {
       const fullPayload = JSON.parse(full.content[0].text);
       assert.equal(fullPayload.items[0].mode, 'full');
       assert.ok(fullPayload.items[0].text.includes('缓冲区内'));
+
+      const invalidMode = await request('tools/call', {
+        name: 'corpus_set_mode',
+        arguments: { docId, mode: 'everything' },
+      });
+      assert.equal(invalidMode.isError, true);
+      assert.equal(JSON.parse(invalidMode.content[0].text).ok, false);
 
       const bad = await request('tools/call', {
         name: 'corpus_search',

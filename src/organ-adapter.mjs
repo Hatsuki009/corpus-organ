@@ -62,7 +62,8 @@ export function createCorpusOrgan(options = {}) {
     options.corpusDir ?? nested.corpusDir ?? options.dir ?? nested.dir ?? '',
   ).trim();
   const topK = Math.max(1, Number(options.topK ?? nested.topK) || DEFAULT_TOP_K);
-  const maxChars = Math.max(1, Number(options.maxChars ?? nested.maxChars) || DEFAULT_MAX_CHARS);
+  const configuredMaxChars = Number(options.maxChars ?? nested.maxChars);
+  const maxChars = configuredMaxChars > 0 ? Math.max(1, configuredMaxChars) : DEFAULT_MAX_CHARS;
   const fullMaxChars = Math.max(1, Number(options.fullMaxChars ?? nested.fullMaxChars) || FULL_MAX_CHARS);
   const configuredScopes = new Set(
     [...(Array.isArray(options.scopes) ? options.scopes : []),
@@ -129,10 +130,12 @@ export function createCorpusOrgan(options = {}) {
    */
   function buildContext(request = {}) {
     const scope = typeof request.scope === 'string' && request.scope.trim() ? request.scope.trim() : '';
-    const budget = Math.max(
-      1,
-      Number(request.maxChars) || (request.full === true ? fullMaxChars : maxChars),
-    );
+    const explicitBudget = Number(request.maxChars);
+    // 不显式给预算时交给引擎按 full 资料自动选择 1200 / 2800。
+    const requestedBudget = explicitBudget > 0
+      ? explicitBudget
+      : (request.full === true ? fullMaxChars : 0);
+    const budgetHint = Math.max(1, requestedBudget || maxChars);
     try {
       const message = String(request.message ?? request.text ?? '');
       const refQuery = extractRef(message);
@@ -141,18 +144,19 @@ export function createCorpusOrgan(options = {}) {
       // 作用域已激活但宿主只给了自然语言消息时，退化为以消息本身作检索词。
       if (!query && scopeActive) query = message.replace(REF_RE, ' ').trim().slice(0, 300);
 
-      if (!scopeActive && !refQuery) return { ...emptyContext('inactive', budget), scope: scope || null };
-      if (!engine) return { ...emptyContext(engineError ? 'engine_error' : 'not_configured', budget), scope: scope || null };
-      if (!query) return { ...emptyContext('no_query', budget), scope: scope || null };
+      if (!scopeActive && !refQuery) return { ...emptyContext('inactive', budgetHint), scope: scope || null };
+      if (!engine) return { ...emptyContext(engineError ? 'engine_error' : 'not_configured', budgetHint), scope: scope || null };
+      if (!query) return { ...emptyContext('no_query', budgetHint), scope: scope || null };
 
       const result = engine.search(query, {
         scope: scope || undefined,
         topK: Number(request.topK) || topK,
-        maxChars: budget,
+        maxChars: requestedBudget || undefined,
       });
       if (!result.ok || !result.items.length) {
-        return { ...emptyContext('no_match', budget), scope: scope || null, query };
+        return { ...emptyContext('no_match', budgetHint), scope: scope || null, query };
       }
+      const budget = Math.max(1, Number(result.maxChars) || budgetHint);
 
       const header = `【关联资料参考（scope: ${scope || 'all'}）】`;
       const lines = result.items.map((item) => {
@@ -174,7 +178,7 @@ export function createCorpusOrgan(options = {}) {
       };
     } catch (err) {
       return {
-        ...emptyContext('error', budget),
+        ...emptyContext('error', budgetHint),
         scope: scope || null,
         error: err instanceof Error ? err.message : String(err),
       };

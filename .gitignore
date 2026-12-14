@@ -1,8 +1,11 @@
 node_modules/
-corpus-data/
 *.log
-*.tmp
-.DS_Store
-coverage/
-.env
 *.bak
+.env.local
+.env
+corpus-data/
+corpus-state/
+local-state/
+coverage/
+.DS_Store
+*.tmp

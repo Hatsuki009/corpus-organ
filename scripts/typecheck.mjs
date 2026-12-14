@@ -48,9 +48,9 @@ for (const file of files) {
 }
 
 if (failures.length) {
-  console.error('typecheck FAILED');
+  console.error(`typecheck FAILED: ${failures.length} error(s)`);
   for (const f of failures) console.error(`- ${f}`);
   process.exit(1);
 }
 
-console.log(`typecheck OK: ${files.length} files, ${importCount} relative imports resolved.`);
+console.log(`typecheck OK: 0 errors, ${files.length} files, ${importCount} relative imports resolved.`);

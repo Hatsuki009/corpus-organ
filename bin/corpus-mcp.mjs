@@ -217,7 +217,20 @@ function main() {
           },
         });
       } catch (err) {
-        sendError(id, -32603, 'Internal error', err instanceof Error ? err.message : String(err));
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              }, null, 2),
+            }],
+            isError: true,
+          },
+        });
       }
       return;
     }
